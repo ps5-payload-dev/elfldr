@@ -15,6 +15,7 @@ along with this program; see the file COPYING. If not, see
 <http://www.gnu.org/licenses/>.  */
 
 #include <arpa/inet.h>
+#include <errno.h>
 #include <ifaddrs.h>
 #include <limits.h>
 #include <netinet/in.h>
@@ -38,12 +39,23 @@ along with this program; see the file COPYING. If not, see
 /**
  * Magic number that socket input starts with (little endian).
  **/
-#define PAYLOAD_MAGIC_ELF      0x464C457F // ELF payload
-#define PAYLOAD_MAGIC_URI_FILE 0x656C6966 // file:// URI
-#define PAYLOAD_MAGIC_URI_HTTP 0x70747468 // http:// or https:// URI
-#define PAYLOAD_MAGIC_PS4_SELF 0x1D3D154F // PS4 SELF payload
-#define PAYLOAD_MAGIC_PS5_SELF 0xEEF51454 // PS5 SELF payload
-#define PAYLOAD_MAGIC_HTTP_GET 0x20544547 // HTTP GET request
+#define PAYLOAD_MAGIC_ELF          0x464C457F // ELF payload
+#define PAYLOAD_MAGIC_URI_FILE     0x656C6966 // file:// URI
+#define PAYLOAD_MAGIC_URI_HTTP     0x70747468 // http:// or https:// URI
+#define PAYLOAD_MAGIC_PS4_SELF     0x1D3D154F // PS4 SELF payload
+#define PAYLOAD_MAGIC_PS5_SELF     0xEEF51454 // PS5 SELF payload
+#define PAYLOAD_MAGIC_HTTP_GET     0x20544547 // HTTP GET request
+#define PAYLOAD_MAGIC_HTTP_POST    0x54534F50 // HTTP POST request
+#define PAYLOAD_MAGIC_HTTP_OPTIONS 0x4954504F // HTTP OPTIONS request
+
+#define HTTP_MAX_HEADER_SIZE 8192
+#define HTTP_MAX_BODY_SIZE   (128U * 1024U * 1024U)
+#define HTTP_CORS_HEADERS    "Access-Control-Allow-Origin: *\r\n"
+#define HTTP_OK_HEADERS      ("HTTP/1.1 200 OK\r\n" \
+                              "Content-Type: text/plain; charset=utf-8\r\n" \
+                              HTTP_CORS_HEADERS \
+                              "Connection: close\r\n" \
+                              "\r\n")
 
 
 /**
@@ -178,15 +190,206 @@ payload_readuri(int fd, char* uri, size_t size) {
 
 
 /**
+ * Read HTTP headers up to "\r\n\r\n" without consuming body bytes.
+ * Returns 0 on success with a NUL-terminated header block in buf, or -1 on error.
+ **/
+static int
+http_read_headers(int fd, char* buf, size_t size) {
+  size_t off = 0;
+  char c;
+  ssize_t n;
+
+  while(off + 1 < size) {
+    if((n=read(fd, &c, 1)) < 0) {
+      if(errno == EINTR) {
+        continue;
+      }
+      return -1;
+    }
+    if(n == 0) {
+      break;
+    }
+    buf[off++] = c;
+    if(off >= 4 && !memcmp(buf + off - 4, "\r\n\r\n", 4)) {
+      buf[off] = 0;
+      return 0;
+    }
+  }
+
+  return -1;
+}
+
+
+/**
+ * Send an HTTP error response with consistent CORS and close headers.
+ **/
+static void
+http_send_error(int fd, const char* status, const char* msg) {
+  char hdr[256];
+  int n = snprintf(hdr, sizeof(hdr),
+                   "HTTP/1.1 %s\r\n"
+                   "Content-Type: text/plain; charset=utf-8\r\n"
+                   HTTP_CORS_HEADERS
+                   "Connection: close\r\n"
+                   "\r\n%s\n",
+                   status, msg);
+  if(n > 0) {
+    write(fd, hdr, (size_t)n);
+  }
+}
+
+
+/**
+ * Handle an HTTP CORS preflight (OPTIONS) request.
+ * Returns 0 after sending 204 No Content, or -1 on malformed input.
+ **/
+static int
+payload_readhttp_options(int fd) {
+  const char* resp = ("HTTP/1.1 204 No Content\r\n"
+                      HTTP_CORS_HEADERS
+                      "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+                      "Access-Control-Allow-Headers: Content-Type\r\n"
+                      "Access-Control-Max-Age: 86400\r\n"
+                      "Connection: close\r\n"
+                      "\r\n");
+  char buf[HTTP_MAX_HEADER_SIZE];
+
+  if(http_read_headers(fd, buf, sizeof(buf))) {
+    return -1;
+  }
+  if(memcmp(buf, "OPTIONS ", 8)) {
+    return -1;
+  }
+
+  write(fd, resp, strlen(resp));
+  return 0;
+}
+
+
+/**
+ * Read an HTTP POST request from fd and extract its request URI (into uri,
+ * up to size bytes) and raw ELF/SELF body.
+ * On success, returns 0, sends HTTP 200 OK, and transfers ownership of
+ * *out_buf (length *out_len) to the caller, which must free() it.
+ * On failure, returns -1, sends an HTTP error response, and leaves *out_buf
+ * and *out_len unchanged.
+ **/
+static int
+payload_readhttp_post(int fd, char* uri, size_t size,
+                      uint8_t** out_buf, size_t* out_len) {
+  char buf[HTTP_MAX_HEADER_SIZE];
+  size_t content_len = 0;
+  int has_len = 0;
+  char* line;
+  char* p;
+
+  if(http_read_headers(fd, buf, sizeof(buf))) {
+    http_send_error(fd, "400 Bad Request", "[elfldr.elf] Invalid HTTP headers");
+    return -1;
+  }
+  if(memcmp(buf, "POST ", 5)) {
+    http_send_error(fd, "400 Bad Request", "[elfldr.elf] Expected POST");
+    return -1;
+  }
+  if(!(p=strchr(buf + 5, ' '))) {
+    http_send_error(fd, "400 Bad Request", "[elfldr.elf] Malformed request line");
+    return -1;
+  }
+  *p = 0;
+  snprintf(uri, size, "file:/%s", buf + 5);
+
+  line = strstr(p + 1, "\r\n");
+  while(line) {
+    char* next;
+    line += 2;
+    if(!*line || !memcmp(line, "\r\n", 2)) {
+      break;
+    }
+    next = strstr(line, "\r\n");
+    if(next) {
+      *next = 0;
+    }
+    if(!strncasecmp(line, "Transfer-Encoding:", 18)) {
+      http_send_error(fd, "501 Not Implemented", "[elfldr.elf] Transfer-Encoding unsupported");
+      return -1;
+    }
+    if(!strncasecmp(line, "Content-Length:", 15)) {
+      char* val = line + 15;
+      char* end = 0;
+      unsigned long long parsed;
+      if(has_len) {
+        http_send_error(fd, "400 Bad Request", "[elfldr.elf] Duplicate Content-Length");
+        return -1;
+      }
+      while(*val == ' ' || *val == '\t') {
+        val++;
+      }
+      errno = 0;
+      parsed = strtoull(val, &end, 10);
+      if(errno || end == val || parsed < 4 || parsed > HTTP_MAX_BODY_SIZE) {
+        http_send_error(fd, "400 Bad Request", "[elfldr.elf] Invalid Content-Length");
+        return -1;
+      }
+      content_len = (size_t)parsed;
+      has_len = 1;
+    }
+    if(!next) {
+      break;
+    }
+    line = next;
+  }
+
+  if(!has_len) {
+    http_send_error(fd, "411 Length Required", "[elfldr.elf] Missing Content-Length");
+    return -1;
+  }
+
+  uint8_t* payload = malloc(content_len);
+  if(!payload) {
+    http_send_error(fd, "500 Internal Server Error", "[elfldr.elf] Out of memory");
+    return -1;
+  }
+
+  size_t total = 0;
+  while(total < content_len) {
+    ssize_t n = read(fd, payload + total, content_len - total);
+    if(n < 0) {
+      if(errno == EINTR) {
+        continue;
+      }
+      free(payload);
+      http_send_error(fd, "400 Bad Request", "[elfldr.elf] Error reading POST body");
+      return -1;
+    }
+    if(n == 0) {
+      free(payload);
+      http_send_error(fd, "400 Bad Request", "[elfldr.elf] Truncated POST body");
+      return -1;
+    }
+    total += (size_t)n;
+  }
+
+  int magic = *((int*)payload);
+  if(magic != PAYLOAD_MAGIC_ELF &&
+     magic != PAYLOAD_MAGIC_PS4_SELF &&
+     magic != PAYLOAD_MAGIC_PS5_SELF) {
+    free(payload);
+    http_send_error(fd, "400 Bad Request", "[elfldr.elf] Unknown payload format");
+    return -1;
+  }
+
+  *out_buf = payload;
+  *out_len = content_len;
+  write(fd, HTTP_OK_HEADERS, strlen(HTTP_OK_HEADERS));
+  return 0;
+}
+
+
+/**
  * Read a HTTP (GET) request.
  **/
 static int
 payload_readhttp(int fd, char* uri, size_t size) {
-  const char *headers = ("HTTP/1.1 200 OK\r\n"
-			 "Content-Type: text/plain; charset=utf-8\r\n"
-			 "Access-Control-Allow-Origin: *\r\n"
-			 "Connection: close\r\n"
-			 "\r\n");
   char buf[PATH_MAX+255] = {0};
   char* param_uri;
   ssize_t n;
@@ -217,7 +420,7 @@ payload_readhttp(int fd, char* uri, size_t size) {
     snprintf(uri, size, "file:/%s", buf+4);
   }
 
-  write(fd, headers, strlen(headers));
+  write(fd, HTTP_OK_HEADERS, strlen(HTTP_OK_HEADERS));
 
   return 0;
 }
@@ -258,6 +461,16 @@ on_connection(int fd) {
     if(payload_readhttp(fd, uri, PATH_MAX) || uri_get_content(uri, &buf, &len)) {
       LOG_PERROR("payload_readhttp");
       write(fd, "[elfldr.elf] Error reading HTTP payload\n\r\0", 42);
+    }
+
+  } else if(magic == PAYLOAD_MAGIC_HTTP_POST) {
+    if(payload_readhttp_post(fd, uri, PATH_MAX, &buf, &len)) {
+      LOG_PERROR("payload_readhttp_post");
+    }
+
+  } else if(magic == PAYLOAD_MAGIC_HTTP_OPTIONS) {
+    if(payload_readhttp_options(fd)) {
+      LOG_PERROR("payload_readhttp_options");
     }
 
   } else if(magic == PAYLOAD_MAGIC_ELF) {
